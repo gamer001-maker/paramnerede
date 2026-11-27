@@ -1,6 +1,6 @@
 'use strict';
 const KEY = 'maas-v1';
-const CATS = { 'Yakıt':'#E4632A', 'Yemek':'#B88400', 'Abonelik':'#2F6FB0', 'Market':'#2E8B6A', 'Fatura':'#7A55A8', 'Diğer':'#6B7C77' };
+const CATS = { 'Yakıt':'#E4632A', 'Yemek':'#B88400', 'Abonelik':'#2F6FB0', 'Market':'#2E8B6A', 'Fatura':'#7A55A8', 'Esnek Hesap':'#B23A5A', 'Diğer':'#6B7C77' };
 const app = document.getElementById('app');
 
 /* ---------- veri ---------- */
@@ -35,13 +35,22 @@ function parseAmount(s) {
   return /^\d+(\.\d{1,2})?$/.test(s) ? Number(s) : NaN;
 }
 
+/* Esnek hesap (KMH): aylık azami faiz (TCMB). Oran değişince buraya yeni satır ekle. */
+const KMH_RATES = [['0000-00', 4.25], ['2026-12', 4.08]];
+const KMH_TAX = 1.30;                                 // %15 KKDF + %15 BSMV
+const autoRate = m => KMH_RATES.filter(r => r[0] <= m).pop()[1];
+const interest = (debt, rate) => Math.round(debt * rate * KMH_TAX) / 100;
+const percent = r => '%' + r.toLocaleString('tr-TR', { maximumFractionDigits: 2 });
+
 /* Bir ayın kayıtları: tek seferlikler + o ay geçerli olan tekrarlayanlar */
 function entries(m) {
   const list = db.items.filter(i => i.month === m).map(i => ({ ...i, rec: false }));
   for (const s of db.series) {
     if (m < s.start || (s.end && m >= s.end) || s.skip.includes(m) || m > thisMonth()) continue;
     const v = s.versions.filter(v => v.from <= m).pop();
-    if (v) list.push({ id: s.id, month: m, cat: v.cat, amount: v.amount, note: v.note, day: Math.min(v.day, daysIn(m)), rec: true });
+    const k = v && v.kmh;
+    const amount = k && !k.manual ? interest(k.debt, k.rate == null ? autoRate(m) : k.rate) : v && v.amount;
+    if (v) list.push({ id: s.id, month: m, cat: v.cat, kmh: k, amount, note: v.note, day: Math.min(v.day, daysIn(m)), rec: true });
   }
   return list.sort((a, b) => b.day - a.day);
 }
@@ -140,7 +149,7 @@ function listView() {
   <h2>Harcamalar</h2>
   <span class="muted">Düzeltmek ya da silmek için kayda dokun.</span>
   ${list.map((e, i) => `<button class="item" data-i="${i}"><span><b>${esc(e.cat)}</b><br>
-    <span class="muted">${e.day} ${monthName(month, { month:'long' })}${e.rec ? ' · her ay ↻' : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span><b>${money(e.amount)}</b></button>`).join('') || '<span class="muted">Kayıt yok.</span>'}
+    <span class="muted">${e.day} ${monthName(month, { month:'long' })}${e.kmh ? ' · borç ' + money(e.kmh.debt) : ''}${e.rec ? ' · her ay ↻' : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span><b>${money(e.amount)}</b></button>`).join('') || '<span class="muted">Kayıt yok.</span>'}
   <div class="fixed"><div><button class="primary" id="add">+ Harcama ekle</button></div></div>`;
   on('#back', back);
   on('#add', () => go({ name: 'form' }));
@@ -160,11 +169,19 @@ function form() {
   const old = view.id ? entries(month).find(e => e.id === view.id) : null;
   if (view.id && !old) { view = { name: 'home' }; return home(); }
   let cat = old ? old.cat : null;
+  const k = old && old.kmh;
+  let manual = !!(k && k.manual);
   const date = old ? `${month}-${pad(old.day)}` : month === thisMonth() ? today() : `${month}-${pad(daysIn(month))}`;
   app.innerHTML = header(old ? 'Harcamayı düzenle' : 'Harcama ekle') + `
   <form id="f" style="display:flex;flex-direction:column;gap:14px" novalidate>
-    <label class="f">Tutar (₺)<input type="text" class="amount" id="amount" inputmode="decimal" autocomplete="off" value="${old ? String(old.amount).replace('.', ',') : ''}"></label>
+    <label class="f" id="amountBox"><span id="amountLabel">Tutar (₺)</span><input type="text" class="amount" id="amount" inputmode="decimal" autocomplete="off" value="${old ? String(old.amount).replace('.', ',') : ''}"></label>
     <div class="chips" role="group" aria-label="Kategori">${Object.keys(CATS).map(c => `<button type="button" data-cat="${c}" aria-pressed="${c === cat}">${c}</button>`).join('')}</div>
+    <div id="kmh" hidden style="display:flex;flex-direction:column;gap:14px">
+      <label class="f">Toplam esnek hesap borcu (₺)<input type="text" class="amount" id="debt" inputmode="decimal" autocomplete="off" value="${k ? String(k.debt).replace('.', ',') : ''}"></label>
+      <label class="switch"><span><b id="autoLabel"></b><br><span class="muted">Kapatırsan oranı kendin yazarsın</span></span><input type="checkbox" id="auto" ${k && k.rate != null ? '' : 'checked'}></label>
+      <label class="f" id="rateBox">Aylık faiz oranı (%)<input type="text" id="rate" inputmode="decimal" autocomplete="off" value="${k && k.rate != null ? String(k.rate).replace('.', ',') : ''}"></label>
+      <span class="muted">30 günlük faiz, vergiler (KKDF + BSMV) dahil. Tahminidir; aşağıdaki tutarı elle değiştirebilirsin.</span>
+    </div>
     <label class="f">Tarih<input type="date" id="date" value="${date}" ${old && old.rec ? `min="${month}-01" max="${month}-${daysIn(month)}"` : `max="${today()}"`}></label>
     <label class="f">Not (istersen)<input type="text" id="note" maxlength="60" value="${old ? esc(old.note) : ''}"></label>
     <label class="switch"><span><b>Her ay kesin ödeniyor</b><br><span class="muted">Sonraki aylara kendiliğinden eklenir</span></span><input type="checkbox" id="rec" ${old && old.rec ? 'checked' : ''}></label>
@@ -176,7 +193,37 @@ function form() {
       : '<button type="button" class="secondary danger" id="del">Sil</button>') : ''}
   </form>`;
   on('#back', back);
-  on('[data-cat]', el => { cat = el.dataset.cat; app.querySelectorAll('[data-cat]').forEach(b => b.setAttribute('aria-pressed', b === el)); });
+  const isKmh = () => cat === 'Esnek Hesap';
+  const formMonth = () => ($('#date').value || date).slice(0, 7);
+  const rateNow = () => $('#auto').checked ? autoRate(formMonth()) : parseAmount($('#rate').value.replace('%', ''));
+  function calc() {
+    $('#autoLabel').textContent = 'Hazır faiz: aylık ' + percent(autoRate(formMonth()));
+    $('#rateBox').hidden = $('#auto').checked;
+    if (!isKmh() || manual) return;
+    const debt = parseAmount($('#debt').value), rate = rateNow();
+    $('#amount').value = debt > 0 && rate >= 0 ? String(interest(debt, rate)).replace('.', ',') : '';
+  }
+  function layout() {
+    $('#kmh').hidden = !isKmh();
+    $('#amountLabel').textContent = isKmh() ? 'Aylık gidere eklenecek faiz (₺)' : 'Tutar (₺)';
+    if (isKmh()) $('#kmh').after($('#amountBox')); else $('#f').prepend($('#amountBox'));
+    calc();
+  }
+  on('[data-cat]', el => {
+    const was = isKmh();
+    cat = el.dataset.cat; app.querySelectorAll('[data-cat]').forEach(b => b.setAttribute('aria-pressed', b === el));
+    if (was !== isKmh()) {
+      manual = false;
+      if (was) $('#amount').value = '';
+      if (!old) $('#rec').checked = isKmh();          // borç faizi her ay işler
+    }
+    layout();
+  });
+  // borç ya da oran değişirse yeniden hesapla; tutar elle yazılırsa ona dokunma
+  for (const id of ['#debt', '#rate', '#auto']) $(id).addEventListener('input', () => { manual = false; calc(); });
+  $('#date').addEventListener('input', calc);
+  $('#amount').addEventListener('input', () => { manual = isKmh() && $('#amount').value.trim() !== ''; });
+  layout();
   const remove = (one, msg) => { if (confirm(msg)) { removeEntry(old, one); save(); back(); } };
   on('#del', () => remove(false, 'Bu kayıt silinsin mi?'));
   on('#delOne', () => remove(true, 'Sadece bu ayki ödeme silinsin mi?'));
@@ -185,12 +232,19 @@ function form() {
     ev.preventDefault();
     const amount = parseAmount($('#amount').value), d = $('#date').value;
     const fail = t => { $('#err').textContent = t; };
-    if (!(amount > 0)) return fail('Geçerli bir tutar yaz.');
     if (!cat) return fail('Kategori seç.');
+    let kmh = null;
+    if (isKmh()) {
+      const debt = parseAmount($('#debt').value), rate = rateNow();
+      if (!(debt > 0)) return fail('Borç tutarını yaz.');
+      if (!(rate >= 0)) return fail('Geçerli bir faiz oranı yaz.');
+      kmh = { debt, rate: $('#auto').checked ? null : rate, manual };
+    }
+    if (!(amount > 0)) return fail('Geçerli bir tutar yaz.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return fail('Tarih seç.');
     if (old && old.rec && d.slice(0, 7) !== month) return fail('Tekrarlayan ödemede tarih bu ayın içinde olmalı.');
     if (d > today() && !(old && old.rec)) return fail('İleri tarihli harcama girilemez.');
-    upsert(old, { month: d.slice(0, 7), day: Number(d.slice(8)), cat, amount, note: $('#note').value.trim() }, $('#rec').checked);
+    upsert(old, { month: d.slice(0, 7), day: Number(d.slice(8)), cat, amount, kmh, note: $('#note').value.trim() }, $('#rec').checked);
     save();
     month = d.slice(0, 7);
     back();
